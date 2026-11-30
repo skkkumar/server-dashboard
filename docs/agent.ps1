@@ -7,7 +7,9 @@ $BaseDir    = 'C:\ProgramData\ServerDash'
 $ConfigPath = Join-Path $BaseDir 'config.json'
 $TokenPath  = Join-Path $BaseDir 'token.txt'
 $LogPath    = Join-Path $BaseDir 'agent.log'
-$AgentVersion = '1.0.0'
+$AgentVersion = '1.1.0'
+$PagesBase  = 'https://skkkumar.github.io/server-dashboard'
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
 function Write-DashLog([string]$msg) {
     try {
@@ -28,6 +30,40 @@ if (Test-Path $ConfigPath) {
 }
 $token = ''
 if (Test-Path $TokenPath) { $token = (Get-Content $TokenPath -Raw).Trim() }
+
+# Any HTTPS origin on this tailnet is also allowed (the UI can be served from a peer)
+$tailnetOriginRegex = $null
+try {
+    $ts = & 'C:\Program Files\Tailscale\tailscale.exe' status --json 2>$null | ConvertFrom-Json
+    if ($ts.MagicDNSSuffix) {
+        $tailnetOriginRegex = '^https://[a-z0-9-]+\.' + [regex]::Escape($ts.MagicDNSSuffix.Trim('.')) + '$'
+    }
+} catch {}
+
+function Test-AllowedOrigin([string]$origin) {
+    if (-not $origin) { return $false }
+    if ($config.allowedOrigins -contains $origin) { return $true }
+    if ($tailnetOriginRegex -and $origin -match $tailnetOriginRegex) { return $true }
+    return $false
+}
+
+# Small cache for proxied UI files from GitHub Pages
+$script:uiCache = @{}
+function Get-UiFile([string]$name, [string]$contentType) {
+    $now = Get-Date
+    $hit = $script:uiCache[$name]
+    if ($hit -and ($now - $hit.at).TotalSeconds -lt 300) { return $hit }
+    try {
+        $r = Invoke-WebRequest -UseBasicParsing -Uri "$PagesBase/$name" -TimeoutSec 20
+        $entry = @{ at = $now; bytes = $r.Content; contentType = $contentType }
+        if ($entry.bytes -is [string]) { $entry.bytes = [System.Text.Encoding]::UTF8.GetBytes($entry.bytes) }
+        $script:uiCache[$name] = $entry
+        return $entry
+    } catch {
+        if ($hit) { return $hit }
+        return $null
+    }
+}
 
 $KeyLineRegex = '^(?<type>(ssh|ecdsa|sk)-[A-Za-z0-9@._\-]+)\s+(?<blob>[A-Za-z0-9+/=]+)(\s+(?<comment>\S.*))?$'
 
@@ -172,7 +208,7 @@ while ($listener.IsListening) {
         $res = $ctx.Response
 
         $origin = $req.Headers['Origin']
-        if ($origin -and ($config.allowedOrigins -contains $origin)) {
+        if (Test-AllowedOrigin $origin) {
             $res.Headers.Add('Access-Control-Allow-Origin', $origin)
             $res.Headers.Add('Vary', 'Origin')
         }
@@ -225,11 +261,26 @@ while ($listener.IsListening) {
                     if ($r.ok) { Send-Json $ctx 200 $r } else { Send-Json $ctx 400 $r }
                 }
             }
-            '^GET /$' {
-                $msg = [System.Text.Encoding]::UTF8.GetBytes("ServerDash agent $AgentVersion on $env:COMPUTERNAME")
-                $res.ContentType = 'text/plain; charset=utf-8'
-                $res.OutputStream.Write($msg, 0, $msg.Length)
-                $res.Close()
+            '^GET /(index\.html)?$' {
+                $ui = Get-UiFile 'index.html' 'text/html; charset=utf-8'
+                if ($ui) {
+                    $res.ContentType = $ui.contentType
+                    $res.OutputStream.Write($ui.bytes, 0, $ui.bytes.Length)
+                    $res.Close()
+                } else {
+                    $msg = [System.Text.Encoding]::UTF8.GetBytes("ServerDash agent $AgentVersion on $env:COMPUTERNAME (dashboard UI unavailable: no internet access to $PagesBase)")
+                    $res.ContentType = 'text/plain; charset=utf-8'
+                    $res.OutputStream.Write($msg, 0, $msg.Length)
+                    $res.Close()
+                }
+            }
+            '^GET /servers\.json$' {
+                $ui = Get-UiFile 'servers.json' 'application/json; charset=utf-8'
+                if ($ui) {
+                    $res.ContentType = $ui.contentType
+                    $res.OutputStream.Write($ui.bytes, 0, $ui.bytes.Length)
+                    $res.Close()
+                } else { Send-Json $ctx 502 @{ error = 'servers.json unavailable' } }
             }
             default { Send-Json $ctx 404 @{ error = 'Not found.' } }
         }

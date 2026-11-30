@@ -146,6 +146,9 @@ a { color: var(--accent); }
   Live data is fetched directly from each machine over your tailnet — this page shows “Offline / unreachable”
   for everything unless this device is connected to Tailscale. Managing keys needs the fleet token
   (on each server in <span style="font-family:var(--mono)">C:\ProgramData\ServerDash\token.txt</span>).
+  Tip: inside the tailnet every server also serves this dashboard itself at
+  <span style="font-family:var(--mono)">https://&lt;server-dns&gt;/</span> — use that if your browser
+  blocks a public page from reaching local addresses.
 </footer>
 
 <dialog id="tokenDlg">
