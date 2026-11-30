@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Server Fleet</title>
+<style>
+:root {
+  color-scheme: light;
+  --page:        #f9f9f7;
+  --surface:     #fcfcfb;
+  --ink:         #0b0b0b;
+  --ink-2:       #52514e;
+  --muted:       #898781;
+  --border:      rgba(11,11,11,0.10);
+  --grid:        #e1e0d9;
+  --accent:      #2a78d6;
+  --good:        #0ca30c;
+  --good-text:   #006300;
+  --warning:     #fab219;
+  --critical:    #d03b3b;
+  --mono: ui-monospace, Consolas, "Cascadia Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page:      #0d0d0d;
+    --surface:   #1a1a19;
+    --ink:       #f0efec;
+    --ink-2:     #c3c2b7;
+    --muted:     #898781;
+    --border:    rgba(255,255,255,0.10);
+    --grid:      #2c2c2a;
+    --accent:    #3987e5;
+    --good:      #0ca30c;
+    --good-text: #0ca30c;
+    --warning:   #fab219;
+    --critical:  #d03b3b;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--ink);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  padding: 24px clamp(16px, 4vw, 48px) 64px;
+}
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 20px; }
+h1 { font-size: 20px; margin: 0; }
+header .sub { color: var(--muted); font-size: 13px; }
+header .spacer { flex: 1; }
+.btn {
+  background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+  border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 13px; cursor: pointer;
+}
+.btn:hover { border-color: var(--muted); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+.card {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+  padding: 18px 18px 14px; display: flex; flex-direction: column; gap: 10px;
+}
+.card h2 { margin: 0; font-size: 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.card .where { color: var(--ink-2); font-size: 12.5px; }
+.card .dns { color: var(--muted); font-size: 12px; font-family: var(--mono); word-break: break-all; }
+.pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600;
+  padding: 2px 10px; border-radius: 999px; border: 1px solid var(--border); }
+.pill.online  { color: var(--good-text); }
+.pill.offline { color: var(--critical); }
+.pill.checking { color: var(--muted); }
+.metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; }
+.metric { min-width: 0; }
+.metric .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.metric .value { font-size: 14px; }
+.meter { height: 4px; border-radius: 2px; background: var(--grid); margin-top: 4px; overflow: hidden; }
+.meter > i { display: block; height: 100%; border-radius: 2px; background: var(--accent); }
+.gpu { border-top: 1px solid var(--grid); padding-top: 8px; }
+.err { color: var(--muted); font-size: 12.5px; }
+details.keys { border-top: 1px solid var(--grid); padding-top: 8px; }
+details.keys summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
+.keyrow { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--grid); font-size: 12.5px; }
+.keyrow .fp { font-family: var(--mono); font-size: 11px; color: var(--muted); word-break: break-all; }
+.keyrow .who { flex: 1; min-width: 0; }
+.keyrow button { font-size: 12px; }
+.addkey { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.addkey textarea {
+  width: 100%; min-height: 54px; resize: vertical; font-family: var(--mono); font-size: 11.5px;
+  background: var(--page); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 8px;
+}
+.msg { font-size: 12.5px; min-height: 1.2em; }
+.msg.ok { color: var(--good-text); }
+.msg.bad { color: var(--critical); }
+section.setup { margin-top: 36px; }
+section.setup h2 { font-size: 16px; }
+.setupbox { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px; }
+.setupbox ol { margin: 8px 0; padding-left: 22px; color: var(--ink-2); }
+.cmd { position: relative; background: var(--page); border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 84px 10px 12px; font-family: var(--mono); font-size: 12.5px; overflow-x: auto; white-space: pre; }
+.cmd button { position: absolute; right: 8px; top: 7px; }
+dialog {
+  background: var(--surface); color: var(--ink); border: 1px solid var(--border); border-radius: 12px;
+  padding: 20px; max-width: 420px; width: calc(100vw - 48px);
+}
+dialog::backdrop { background: rgba(0,0,0,.4); }
+dialog input { width: 100%; font: inherit; padding: 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--page); color: var(--ink); margin: 10px 0 14px; }
+dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
+footer { margin-top: 40px; color: var(--muted); font-size: 12px; }
+a { color: var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Server Fleet</h1>
+  <span class="sub" id="suffix"></span>
+  <span class="spacer"></span>
+  <span class="sub" id="refreshed"></span>
+  <button class="btn" id="tokenBtn">Set token</button>
+</header>
+
+<div class="grid" id="grid"></div>
+
+<section class="setup">
+  <h2>Add a new server</h2>
+  <div class="setupbox">
+    <ol>
+      <li>On the new Windows machine, open <strong>PowerShell as Administrator</strong> and run:</li>
+    </ol>
+    <div class="cmd" id="cmd1">irm https://skkkumar.github.io/server-dashboard/setup.ps1 | iex<button class="btn" data-copy="cmd1">Copy</button></div>
+    <ol start="2">
+      <li>It installs OpenSSH (key login), Tailscale, and the status agent. If Tailscale asks for a login,
+          finish it in the browser — or join unattended with a
+          <a href="https://login.tailscale.com/admin/settings/keys" target="_blank" rel="noopener">pre-auth key</a> and the fleet token:</li>
+    </ol>
+    <div class="cmd" id="cmd2">iex "&amp; { $(irm https://skkkumar.github.io/server-dashboard/setup.ps1) } -AuthKey tskey-auth-XXXX -DashToken YOURTOKEN"<button class="btn" data-copy="cmd2">Copy</button></div>
+    <ol start="3">
+      <li>Add the machine to <a href="https://github.com/skkkumar/server-dashboard/edit/main/docs/servers.json" target="_blank" rel="noopener">servers.json</a>
+          (the setup script prints the exact line) — it appears here on the next reload.</li>
+      <li>In the firmware menu, set <em>Restore AC Power Loss</em> to <em>Power On</em> so it survives outages.</li>
+    </ol>
+  </div>
+</section>
+
+<footer>
+  Live data is fetched directly from each machine over your tailnet — this page shows “Offline / unreachable”
+  for everything unless this device is connected to Tailscale. Managing keys needs the fleet token
+  (on each server in <span style="font-family:var(--mono)">C:\ProgramData\ServerDash\token.txt</span>).
+</footer>
+
+<dialog id="tokenDlg">
+  <strong>Fleet token</strong>
+  <p class="sub" style="color:var(--ink-2);margin:6px 0 0">Needed only to add or remove SSH keys. Stored in this browser.</p>
+  <input type="password" id="tokenInput" placeholder="paste token">
+  <div class="row">
+    <button class="btn" id="tokenCancel">Cancel</button>
+    <button class="btn primary" id="tokenSave">Save</button>
+  </div>
+</dialog>
+
+<script>
+const POLL_MS = 15000;
+let servers = [];
+const token = {
+  get: () => { try { return localStorage.getItem('dashToken') || ''; } catch { return ''; } },
+  set: v => { try { localStorage.setItem('dashToken', v); } catch {} },
+};
+
+const fmtUp = s => {
+  const d = Math.floor(s/86400), h = Math.floor(s%86400/3600), m = Math.floor(s%3600/60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+};
+const gb = mb => (mb/1024).toFixed(1);
+
+function el(html) { const t = document.createElement('template'); t.innerHTML = html.trim(); return t.content.firstChild; }
+
+function card(s) {
+  const c = el(`<div class="card" id="card-${s.name}">
+    <h2>${s.name} <span class="pill checking" data-pill>&#9679; Checking&hellip;</span></h2>
+    <div class="where">${s.location || ''} ${s.notes ? '&middot; ' + s.notes : ''}</div>
+    <div class="dns">${s.dns}</div>
+    <div data-body><div class="err">Waiting for first poll&hellip;</div></div>
+    <details class="keys"><summary>SSH access keys</summary><div data-keys></div>
+      <div class="addkey">
+        <textarea placeholder="ssh-ed25519 AAAA... user@machine" data-newkey></textarea>
+        <div style="display:flex;gap:8px;align-items:center">
+          <button class="btn primary" data-addbtn>Add key</button>
+          <span class="msg" data-msg></span>
+        </div>
+      </div>
+    </details>
+  </div>`);
+  c.querySelector('details').addEventListener('toggle', e => { if (e.target.open) loadKeys(s); });
+  c.querySelector('[data-addbtn]').addEventListener('click', () => addKey(s));
+  return c;
+}
+
+async function api(s, path, opts = {}) {
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), 6000);
+  try {
+    const r = await fetch(`https://${s.dns}${path}`, { ...opts, signal: ctrl.signal });
+    const j = await r.json();
+    return { ok: r.ok, status: r.status, data: j };
+  } finally { clearTimeout(t); }
+}
+
+function pill(s, cls, text) {
+  const p = document.querySelector(`#card-${s.name} [data-pill]`);
+  p.className = `pill ${cls}`;
+  p.innerHTML = (cls === 'online' ? '&#9679; ' : cls === 'offline' ? '&#9675; ' : '&#9679; ') + text;
+}
+
+async function poll(s) {
+  const body = document.querySelector(`#card-${s.name} [data-body]`);
+  try {
+    const { data: d } = await api(s, '/api/status');
+    pill(s, 'online', 'Online');
+    const memUsed = d.memTotalMB - d.memFreeMB;
+    const diskUsed = d.diskTotalGB - d.diskFreeGB;
+    let gpuHtml = '';
+    for (const g of (d.gpus || [])) {
+      gpuHtml += `<div class="gpu metrics">
+        <div class="metric"><div class="label">GPU &middot; ${g.name}</div>
+          <div class="value">${g.utilPct}% &middot; ${g.tempC}&deg;C</div>
+          <div class="meter"><i style="width:${g.utilPct}%"></i></div></div>
+        <div class="metric"><div class="label">VRAM</div>
+          <div class="value">${gb(g.memUsedMB)} / ${gb(g.memTotalMB)} GB</div>
+          <div class="meter"><i style="width:${(100*g.memUsedMB/g.memTotalMB).toFixed(0)}%"></i></div></div>
+      </div>`;
+    }
+    body.innerHTML = `<div class="metrics">
+      <div class="metric"><div class="label">Uptime</div><div class="value">${fmtUp(d.uptimeSec)}</div></div>
+      <div class="metric"><div class="label">sshd</div><div class="value">${d.sshd}</div></div>
+      <div class="metric"><div class="label">CPU</div><div class="value">${d.cpuPct ?? '?'}%</div>
+        <div class="meter"><i style="width:${d.cpuPct ?? 0}%"></i></div></div>
+      <div class="metric"><div class="label">RAM</div><div class="value">${gb(memUsed)} / ${gb(d.memTotalMB)} GB</div>
+        <div class="meter"><i style="width:${(100*memUsed/d.memTotalMB).toFixed(0)}%"></i></div></div>
+      <div class="metric"><div class="label">Disk C:</div><div class="value">${diskUsed.toFixed(0)} / ${d.diskTotalGB.toFixed(0)} GB</div>
+        <div class="meter"><i style="width:${(100*diskUsed/d.diskTotalGB).toFixed(0)}%"></i></div></div>
+      <div class="metric"><div class="label">OS</div><div class="value" style="font-size:12px">${d.os.replace('Microsoft ','')}</div></div>
+    </div>${gpuHtml}`;
+  } catch {
+    pill(s, 'offline', 'Offline');
+    body.innerHTML = `<div class="err">Unreachable &mdash; the machine is down, or this device isn&rsquo;t on the tailnet.</div>`;
+  }
+}
+
+async function loadKeys(s) {
+  const box = document.querySelector(`#card-${s.name} [data-keys]`);
+  box.innerHTML = '<div class="err">Loading&hellip;</div>';
+  try {
+    const { data } = await api(s, '/api/keys');
+    box.innerHTML = '';
+    for (const k of (data.keys || [])) {
+      const row = el(`<div class="keyrow">
+        <div class="who"><div>${k.comment || '(no comment)'} <span style="color:var(--muted)">&middot; ${k.type}</span></div>
+        <div class="fp">${k.fingerprint}</div></div>
+        <button class="btn" data-del>Remove</button></div>`);
+      row.querySelector('[data-del]').addEventListener('click', async ev => {
+        const b = ev.target;
+        if (b.textContent !== 'Confirm?') { b.textContent = 'Confirm?'; setTimeout(() => b.textContent = 'Remove', 3000); return; }
+        await mutateKey(s, 'DELETE', { fingerprint: k.fingerprint });
+        loadKeys(s);
+      });
+      box.appendChild(row);
+    }
+    if (!box.children.length) box.innerHTML = '<div class="err">No keys authorized.</div>';
+  } catch {
+    box.innerHTML = '<div class="err">Could not load keys (machine unreachable).</div>';
+  }
+}
+
+async function mutateKey(s, method, payload) {
+  const msg = document.querySelector(`#card-${s.name} [data-msg]`);
+  if (!token.get()) { openTokenDlg(); return false; }
+  msg.className = 'msg'; msg.textContent = '…';
+  try {
+    const { ok, status, data } = await api(s, '/api/keys', {
+      method, headers: { 'Content-Type': 'application/json', 'X-Dash-Token': token.get() },
+      body: JSON.stringify(payload),
+    });
+    if (ok) { msg.className = 'msg ok'; msg.textContent = method === 'POST' ? 'Key added.' : 'Key removed.'; return true; }
+    msg.className = 'msg bad';
+    msg.textContent = status === 401 ? 'Wrong token — click “Set token”.' : (data.error || 'Failed.');
+    return false;
+  } catch { msg.className = 'msg bad'; msg.textContent = 'Request failed (unreachable?).'; return false; }
+}
+
+async function addKey(s) {
+  const ta = document.querySelector(`#card-${s.name} [data-newkey]`);
+  const key = ta.value.trim();
+  if (!key) return;
+  if (await mutateKey(s, 'POST', { key })) { ta.value = ''; loadKeys(s); }
+}
+
+function openTokenDlg() {
+  const d = document.getElementById('tokenDlg');
+  document.getElementById('tokenInput').value = token.get();
+  d.showModal();
+}
+document.getElementById('tokenBtn').addEventListener('click', openTokenDlg);
+document.getElementById('tokenCancel').addEventListener('click', () => document.getElementById('tokenDlg').close());
+document.getElementById('tokenSave').addEventListener('click', () => {
+  token.set(document.getElementById('tokenInput').value.trim());
+  document.getElementById('tokenDlg').close();
+});
+document.querySelectorAll('[data-copy]').forEach(b => b.addEventListener('click', () => {
+  const node = document.getElementById(b.dataset.copy).cloneNode(true);
+  node.querySelector('button').remove();
+  navigator.clipboard.writeText(node.textContent.trim());
+  b.textContent = 'Copied'; setTimeout(() => b.textContent = 'Copy', 1500);
+}));
+
+async function main() {
+  servers = await (await fetch('servers.json', { cache: 'no-store' })).json();
+  if (servers.length) document.getElementById('suffix').textContent = servers[0].dns.split('.').slice(1).join('.');
+  const grid = document.getElementById('grid');
+  servers.forEach(s => grid.appendChild(card(s)));
+  const tick = async () => {
+    await Promise.allSettled(servers.map(poll));
+    document.getElementById('refreshed').textContent = 'updated ' + new Date().toLocaleTimeString();
+  };
+  tick();
+  setInterval(tick, POLL_MS);
+}
+main();
+</script>
+</body>
+</html>

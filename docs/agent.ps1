@@ -1,0 +1,232 @@
+# ServerDash agent - tiny status + SSH-access API served on localhost,
+# exposed to the tailnet via `tailscale serve` (TLS, tailnet-only).
+# Runs as SYSTEM from a scheduled task. Windows PowerShell 5.1 compatible.
+$ErrorActionPreference = 'Continue'
+
+$BaseDir    = 'C:\ProgramData\ServerDash'
+$ConfigPath = Join-Path $BaseDir 'config.json'
+$TokenPath  = Join-Path $BaseDir 'token.txt'
+$LogPath    = Join-Path $BaseDir 'agent.log'
+$AgentVersion = '1.0.0'
+
+function Write-DashLog([string]$msg) {
+    try {
+        if ((Test-Path $LogPath) -and ((Get-Item $LogPath).Length -gt 1MB)) {
+            Move-Item -Force $LogPath ($LogPath + '.old')
+        }
+        Add-Content -Path $LogPath -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg)
+    } catch {}
+}
+
+# ---- config ----
+$config = @{ port = 8484; allowedOrigins = @(); keysPath = 'C:\ProgramData\ssh\administrators_authorized_keys' }
+if (Test-Path $ConfigPath) {
+    $j = Get-Content $ConfigPath -Raw | ConvertFrom-Json
+    if ($j.port)           { $config.port = [int]$j.port }
+    if ($j.allowedOrigins) { $config.allowedOrigins = @($j.allowedOrigins) }
+    if ($j.keysPath)       { $config.keysPath = [string]$j.keysPath }
+}
+$token = ''
+if (Test-Path $TokenPath) { $token = (Get-Content $TokenPath -Raw).Trim() }
+
+$KeyLineRegex = '^(?<type>(ssh|ecdsa|sk)-[A-Za-z0-9@._\-]+)\s+(?<blob>[A-Za-z0-9+/=]+)(\s+(?<comment>\S.*))?$'
+
+function Get-KeyFingerprint([string]$blob) {
+    try {
+        $bytes = [Convert]::FromBase64String($blob)
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $hash = $sha.ComputeHash($bytes)
+        return 'SHA256:' + [Convert]::ToBase64String($hash).TrimEnd('=')
+    } catch { return 'invalid' }
+}
+
+function Read-AuthorizedKeys {
+    $entries = @()
+    if (-not (Test-Path $config.keysPath)) { return ,$entries }
+    $lines = [System.IO.File]::ReadAllLines($config.keysPath)
+    foreach ($line in $lines) {
+        $t = $line.Trim()
+        if ($t -eq '' -or $t.StartsWith('#')) { continue }
+        $m = [regex]::Match($t, $KeyLineRegex)
+        if ($m.Success) {
+            $entries += @{
+                type        = $m.Groups['type'].Value
+                comment     = $m.Groups['comment'].Value
+                fingerprint = Get-KeyFingerprint $m.Groups['blob'].Value
+            }
+        } else {
+            $entries += @{ type = 'unparsed'; comment = $t.Substring(0, [Math]::Min(40, $t.Length)); fingerprint = 'unparsed' }
+        }
+    }
+    return ,$entries
+}
+
+function Add-AuthorizedKey([string]$keyLine) {
+    $t = $keyLine.Trim()
+    $m = [regex]::Match($t, $KeyLineRegex)
+    if (-not $m.Success) { return @{ ok = $false; error = 'Key does not look like an OpenSSH public key line.' } }
+    $newBlob = $m.Groups['blob'].Value
+    $fp = Get-KeyFingerprint $newBlob
+    if ($fp -eq 'invalid') { return @{ ok = $false; error = 'Key material is not valid base64.' } }
+    $existing = ''
+    if (Test-Path $config.keysPath) { $existing = [System.IO.File]::ReadAllText($config.keysPath) }
+    foreach ($line in ($existing -split "`r?`n")) {
+        $em = [regex]::Match($line.Trim(), $KeyLineRegex)
+        if ($em.Success -and $em.Groups['blob'].Value -eq $newBlob) {
+            return @{ ok = $false; error = 'This key is already authorized.' }
+        }
+    }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    if ($existing.Length -gt 0 -and -not $existing.EndsWith("`n")) { $existing += "`n" }
+    [System.IO.File]::WriteAllText($config.keysPath, $existing + $t + "`n", $enc)
+    Write-DashLog ("key ADDED {0} ({1})" -f $fp, $m.Groups['comment'].Value)
+    return @{ ok = $true; fingerprint = $fp }
+}
+
+function Remove-AuthorizedKey([string]$fingerprint) {
+    if (-not (Test-Path $config.keysPath)) { return @{ ok = $false; error = 'No authorized keys file.' } }
+    $lines = [System.IO.File]::ReadAllLines($config.keysPath)
+    $kept = New-Object System.Collections.Generic.List[string]
+    $removed = 0
+    foreach ($line in $lines) {
+        $m = [regex]::Match($line.Trim(), $KeyLineRegex)
+        if ($m.Success -and (Get-KeyFingerprint $m.Groups['blob'].Value) -eq $fingerprint) { $removed++; continue }
+        $kept.Add($line)
+    }
+    if ($removed -eq 0) { return @{ ok = $false; error = 'No key with that fingerprint.' } }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    $text = ($kept -join "`n").TrimEnd("`n")
+    if ($text.Length -gt 0) { $text += "`n" }
+    [System.IO.File]::WriteAllText($config.keysPath, $text, $enc)
+    Write-DashLog ("key REMOVED {0}" -f $fingerprint)
+    return @{ ok = $true; removed = $removed }
+}
+
+function Get-NvidiaSmiPath {
+    $c = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
+    if ($c) { return $c.Source }
+    foreach ($p in @("$env:SystemRoot\System32\nvidia-smi.exe", 'C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe')) {
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+$NvSmi = Get-NvidiaSmiPath
+
+function Get-StatusObject {
+    $os = Get-CimInstance Win32_OperatingSystem
+    $uptime = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds
+    $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+    $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+    $sshd = Get-Service sshd -ErrorAction SilentlyContinue
+    $gpus = @()
+    if ($NvSmi) {
+        $out = & $NvSmi --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits 2>$null
+        foreach ($line in @($out)) {
+            $parts = "$line" -split ',\s*'
+            if ($parts.Count -ge 5) {
+                $gpus += @{ name = $parts[0]; utilPct = [int]$parts[1]; memUsedMB = [int]$parts[2]; memTotalMB = [int]$parts[3]; tempC = [int]$parts[4] }
+            }
+        }
+    }
+    return @{
+        host         = $env:COMPUTERNAME
+        os           = $os.Caption.Trim()
+        uptimeSec    = $uptime
+        cpuPct       = if ($null -ne $cpu) { [int]$cpu } else { $null }
+        memTotalMB   = [int]($os.TotalVisibleMemorySize / 1024)
+        memFreeMB    = [int]($os.FreePhysicalMemory / 1024)
+        diskTotalGB  = [math]::Round($disk.Size / 1GB, 1)
+        diskFreeGB   = [math]::Round($disk.FreeSpace / 1GB, 1)
+        gpus         = $gpus
+        sshd         = if ($sshd) { "$($sshd.Status)" } else { 'absent' }
+        agentVersion = $AgentVersion
+        time         = (Get-Date).ToUniversalTime().ToString('o')
+    }
+}
+
+# ---- HTTP server ----
+$listener = New-Object System.Net.HttpListener
+$prefix = "http://127.0.0.1:$($config.port)/"
+$listener.Prefixes.Add($prefix)
+$listener.Start()
+Write-DashLog "agent $AgentVersion listening on $prefix"
+
+function Send-Json($ctx, [int]$code, $obj) {
+    $json = $obj | ConvertTo-Json -Depth 6 -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+    $ctx.Response.StatusCode = $code
+    $ctx.Response.ContentType = 'application/json; charset=utf-8'
+    $ctx.Response.ContentLength64 = $bytes.Length
+    $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+    $ctx.Response.Close()
+}
+
+while ($listener.IsListening) {
+    try {
+        $ctx = $listener.GetContext()
+        $req = $ctx.Request
+        $res = $ctx.Response
+
+        $origin = $req.Headers['Origin']
+        if ($origin -and ($config.allowedOrigins -contains $origin)) {
+            $res.Headers.Add('Access-Control-Allow-Origin', $origin)
+            $res.Headers.Add('Vary', 'Origin')
+        }
+
+        if ($req.HttpMethod -eq 'OPTIONS') {
+            $res.Headers.Add('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+            $res.Headers.Add('Access-Control-Allow-Headers', 'Content-Type, X-Dash-Token')
+            $res.Headers.Add('Access-Control-Max-Age', '86400')
+            $res.StatusCode = 204
+            $res.Close()
+            continue
+        }
+
+        $path = $req.Url.AbsolutePath
+        $body = $null
+        if ($req.HasEntityBody) {
+            $reader = New-Object System.IO.StreamReader($req.InputStream, $req.ContentEncoding)
+            $raw = $reader.ReadToEnd()
+            if ($raw) { try { $body = $raw | ConvertFrom-Json } catch {} }
+        }
+
+        $needsAuth = ($req.HttpMethod -eq 'POST' -or $req.HttpMethod -eq 'DELETE')
+        if ($needsAuth) {
+            $given = $req.Headers['X-Dash-Token']
+            if (-not $token -or $given -ne $token) {
+                Send-Json $ctx 401 @{ error = 'Missing or wrong X-Dash-Token.' }
+                continue
+            }
+        }
+
+        switch -Regex ("$($req.HttpMethod) $path") {
+            '^GET /api/ping$'   { Send-Json $ctx 200 @{ ok = $true } }
+            '^GET /api/status$' { Send-Json $ctx 200 (Get-StatusObject) }
+            '^GET /api/keys$'   { Send-Json $ctx 200 @{ keys = (Read-AuthorizedKeys) } }
+            '^POST /api/keys$'  {
+                if (-not $body -or -not $body.key) { Send-Json $ctx 400 @{ error = 'Body must be JSON: {"key":"ssh-ed25519 AAAA... comment"}' } }
+                else {
+                    $r = Add-AuthorizedKey ([string]$body.key)
+                    if ($r.ok) { Send-Json $ctx 200 $r } else { Send-Json $ctx 400 $r }
+                }
+            }
+            '^DELETE /api/keys$' {
+                if (-not $body -or -not $body.fingerprint) { Send-Json $ctx 400 @{ error = 'Body must be JSON: {"fingerprint":"SHA256:..."}' } }
+                else {
+                    $r = Remove-AuthorizedKey ([string]$body.fingerprint)
+                    if ($r.ok) { Send-Json $ctx 200 $r } else { Send-Json $ctx 400 $r }
+                }
+            }
+            '^GET /$' {
+                $msg = [System.Text.Encoding]::UTF8.GetBytes("ServerDash agent $AgentVersion on $env:COMPUTERNAME")
+                $res.ContentType = 'text/plain; charset=utf-8'
+                $res.OutputStream.Write($msg, 0, $msg.Length)
+                $res.Close()
+            }
+            default { Send-Json $ctx 404 @{ error = 'Not found.' } }
+        }
+    } catch {
+        Write-DashLog ("request error: " + $_.Exception.Message)
+        try { $ctx.Response.Close() } catch {}
+    }
+}
