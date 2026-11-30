@@ -207,7 +207,7 @@ function Get-QuickSample {
             if ($p.Count -ge 3) { $gpu = [int]$p[0]; $vramPct = [int](100.0 * [double]$p[1] / [Math]::Max(1, [double]$p[2])) }
         }
     }
-    return @{ cpu = [int]$cpu; gpu = $gpu; memPct = $memPct; vramPct = $vramPct }
+    return [pscustomobject]@{ cpu = [int]$cpu; gpu = $gpu; memPct = $memPct; vramPct = $vramPct }
 }
 
 function Save-HourRollup {
