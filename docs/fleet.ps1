@@ -73,6 +73,23 @@ function Resolve-Target([string]$name) {
 $cmd = if ($args.Count) { [string]$args[0] } else { 'help' }
 switch ($cmd) {
     'status' { Show-Status }
+    'usage' {
+        if ($args.Count -lt 2) { throw 'Usage: fleet usage <server> [hourly|daily|weekly|monthly]' }
+        $s = Resolve-Target ([string]$args[1])
+        $period = if ($args.Count -ge 3) { [string]$args[2] } else { 'daily' }
+        $h = Invoke-RestMethod -Uri "https://$($s.dns)/api/history?period=$period" -TimeoutSec 15
+        @($h.buckets) | ForEach-Object {
+            [pscustomobject]@{
+                bucket    = $_.t
+                busyHours = [math]::Round($_.busyMin / 60, 1)
+                recordedH = $_.hoursRecorded
+                avgGpu    = $_.avgGpu
+                maxGpu    = $_.maxGpu
+                avgCpu    = $_.avgCpu
+            }
+        } | Format-Table -AutoSize
+        Write-Host "busy = GPU >= $($h.busyRule.gpuPct)% or CPU >= $($h.busyRule.cpuPct)%"
+    }
     'run' {
         if ($args.Count -lt 3) { throw 'Usage: fleet run <server|auto> <command...>' }
         $s = Resolve-Target ([string]$args[1])
@@ -98,6 +115,7 @@ switch ($cmd) {
     default {
         Write-Host 'fleet - GPU server fleet CLI'
         Write-Host '  fleet status'
+        Write-Host '  fleet usage <server> [hourly|daily|weekly|monthly]'
         Write-Host '  fleet run <server|auto> <command...>'
         Write-Host '  fleet push <server> <localPath> [remotePath]'
         Write-Host '  fleet pull <server> <remotePath> [localPath]'

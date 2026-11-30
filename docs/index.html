@@ -89,6 +89,13 @@ details.keys summary { cursor: pointer; color: var(--ink-2); font-size: 13px; }
   background: var(--page); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 8px;
 }
 .msg { font-size: 12.5px; min-height: 1.2em; }
+.tabs { display: flex; gap: 6px; margin: 8px 0 0; flex-wrap: wrap; }
+.tabs button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.bars { display: flex; align-items: flex-end; gap: 2px; height: 110px; margin-top: 10px; }
+.bars i { flex: 1; background: var(--accent); border-radius: 3px 3px 0 0; min-height: 2px; }
+.bars i.zero { background: var(--grid); }
+.axis { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 4px; }
+.usum { font-size: 12.5px; color: var(--ink-2); margin-top: 6px; }
 .msg.ok { color: var(--good-text); }
 .msg.bad { color: var(--critical); }
 section.setup { margin-top: 36px; }
@@ -211,9 +218,25 @@ function card(s) {
         </div>
       </div>
     </details>
+    <details class="keys" data-usaged><summary>Usage history</summary>
+      <div class="tabs">
+        <button class="btn" data-p="hourly">Hourly</button>
+        <button class="btn on" data-p="daily">Daily</button>
+        <button class="btn" data-p="weekly">Weekly</button>
+        <button class="btn" data-p="monthly">Monthly</button>
+      </div>
+      <div data-usage></div>
+    </details>
   </div>`);
   c.querySelector('details').addEventListener('toggle', e => { if (e.target.open) loadKeys(s); });
   c.querySelector('[data-addbtn]').addEventListener('click', () => addKey(s));
+  const ud = c.querySelector('[data-usaged]');
+  ud.addEventListener('toggle', e => { if (e.target.open) loadUsage(s, ud.querySelector('.tabs .on').dataset.p); });
+  ud.querySelectorAll('.tabs button').forEach(b => b.addEventListener('click', () => {
+    ud.querySelectorAll('.tabs button').forEach(x => x.classList.remove('on'));
+    b.classList.add('on');
+    loadUsage(s, b.dataset.p);
+  }));
   return c;
 }
 
@@ -295,6 +318,35 @@ async function loadKeys(s) {
     if (!box.children.length) box.innerHTML = '<div class="err">No keys authorized.</div>';
   } catch {
     box.innerHTML = '<div class="err">Could not load keys (machine unreachable).</div>';
+  }
+}
+
+const bucketCapMin = { hourly: 60, daily: 1440, weekly: 10080, monthly: 44640 };
+async function loadUsage(s, period) {
+  const box = document.querySelector(`#card-${s.name} [data-usage]`);
+  box.innerHTML = '<div class="err">Loading&hellip;</div>';
+  try {
+    const { data } = await api(s, '/api/history?period=' + period);
+    const b = data.buckets || [];
+    if (!b.length) { box.innerHTML = '<div class="err">No history yet &mdash; recording starts when the machine runs the v1.2+ agent.</div>'; return; }
+    const totBusy = b.reduce((a, x) => a + x.busyMin, 0);
+    const totRec = b.reduce((a, x) => a + x.hoursRecorded, 0);
+    let bars = '';
+    for (const x of b) {
+      const cap = Math.min(bucketCapMin[period], x.hoursRecorded * 60) || 1;
+      const pct = Math.min(100, 100 * x.busyMin / cap);
+      const tip = `${x.t} — busy ${(x.busyMin/60).toFixed(1)} h of ${x.hoursRecorded} h recorded`
+        + (x.avgGpu != null ? `, GPU avg ${x.avgGpu}% max ${x.maxGpu}%` : '')
+        + (x.avgCpu != null ? `, CPU avg ${x.avgCpu}%` : '');
+      bars += `<i class="${x.busyMin ? '' : 'zero'}" style="height:${Math.max(2, pct)}%" title="${tip}"></i>`;
+    }
+    box.innerHTML = `<div class="bars">${bars}</div>
+      <div class="axis"><span>${b[0].t}</span><span>${b[b.length-1].t}</span></div>
+      <div class="usum">Busy <strong>${(totBusy/60).toFixed(1)} h</strong> of ${totRec} h recorded
+        (${totRec ? (100 * totBusy / 60 / totRec).toFixed(0) : 0}% utilized).
+        Busy = GPU &ge; ${data.busyRule.gpuPct}% or CPU &ge; ${data.busyRule.cpuPct}%. Hover a bar for detail.</div>`;
+  } catch {
+    box.innerHTML = '<div class="err">Could not load history (agent too old, or unreachable).</div>';
   }
 }
 

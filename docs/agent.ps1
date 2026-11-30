@@ -1,5 +1,5 @@
-# ServerDash agent - tiny status + SSH-access API served on localhost,
-# exposed to the tailnet via `tailscale serve` (TLS, tailnet-only).
+# ServerDash agent - tiny status + SSH-access + utilization-history API served on
+# localhost, exposed to the tailnet via `tailscale serve` (TLS, tailnet-only).
 # Runs as SYSTEM from a scheduled task. Windows PowerShell 5.1 compatible.
 $ErrorActionPreference = 'Continue'
 
@@ -7,7 +7,7 @@ $BaseDir    = 'C:\ProgramData\ServerDash'
 $ConfigPath = Join-Path $BaseDir 'config.json'
 $TokenPath  = Join-Path $BaseDir 'token.txt'
 $LogPath    = Join-Path $BaseDir 'agent.log'
-$AgentVersion = '1.1.0'
+$AgentVersion = '1.2.0'
 $PagesBase  = 'https://skkkumar.github.io/server-dashboard'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
@@ -21,12 +21,14 @@ function Write-DashLog([string]$msg) {
 }
 
 # ---- config ----
-$config = @{ port = 8484; allowedOrigins = @(); keysPath = 'C:\ProgramData\ssh\administrators_authorized_keys' }
+$config = @{ port = 8484; allowedOrigins = @(); keysPath = 'C:\ProgramData\ssh\administrators_authorized_keys'; busyGpuPct = 30; busyCpuPct = 50 }
 if (Test-Path $ConfigPath) {
     $j = Get-Content $ConfigPath -Raw | ConvertFrom-Json
     if ($j.port)           { $config.port = [int]$j.port }
     if ($j.allowedOrigins) { $config.allowedOrigins = @($j.allowedOrigins) }
     if ($j.keysPath)       { $config.keysPath = [string]$j.keysPath }
+    if ($j.busyGpuPct)     { $config.busyGpuPct = [int]$j.busyGpuPct }
+    if ($j.busyCpuPct)     { $config.busyCpuPct = [int]$j.busyCpuPct }
 }
 $token = ''
 if (Test-Path $TokenPath) { $token = (Get-Content $TokenPath -Raw).Trim() }
@@ -184,6 +186,154 @@ function Get-StatusObject {
     }
 }
 
+# ---- utilization history (1-min samples -> hourly rollups on disk) ----
+$HistDir = Join-Path $BaseDir 'history'
+if (-not (Test-Path $HistDir)) { New-Item -ItemType Directory -Path $HistDir -Force | Out-Null }
+$HourlyCsv = Join-Path $HistDir 'hourly.csv'
+$script:minBuf = New-Object System.Collections.ArrayList
+$script:bufHourKey = $null
+$script:lastSampleAt = [datetime]::MinValue
+$script:lastPruneDay = ''
+
+function Get-QuickSample {
+    $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+    $os = Get-CimInstance Win32_OperatingSystem
+    $memPct = [int](100 - 100.0 * $os.FreePhysicalMemory / $os.TotalVisibleMemorySize)
+    $gpu = $null; $vramPct = $null
+    if ($NvSmi) {
+        $out = @(& $NvSmi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>$null) | Select-Object -First 1
+        if ($out) {
+            $p = "$out" -split ',\s*'
+            if ($p.Count -ge 3) { $gpu = [int]$p[0]; $vramPct = [int](100.0 * [double]$p[1] / [Math]::Max(1, [double]$p[2])) }
+        }
+    }
+    return @{ cpu = [int]$cpu; gpu = $gpu; memPct = $memPct; vramPct = $vramPct }
+}
+
+function Save-HourRollup {
+    if ($script:minBuf.Count -eq 0 -or -not $script:bufHourKey) { return }
+    $cpuAvg = [math]::Round(($script:minBuf | Measure-Object -Property cpu -Average).Average, 1)
+    $gpuVals = @($script:minBuf | Where-Object { $null -ne $_.gpu })
+    $gpuAvg = ''
+    $gpuMax = ''
+    if ($gpuVals.Count) {
+        $gpuAvg = [math]::Round(($gpuVals | Measure-Object -Property gpu -Average).Average, 1)
+        $gpuMax = ($gpuVals | Measure-Object -Property gpu -Maximum).Maximum
+    }
+    $busy = @($script:minBuf | Where-Object { ($null -ne $_.gpu -and $_.gpu -ge $config.busyGpuPct) -or ($_.cpu -ge $config.busyCpuPct) }).Count
+    Add-Content -Path $HourlyCsv -Value ("{0},{1},{2},{3},{4},{5}" -f $script:bufHourKey, $cpuAvg, $gpuAvg, $gpuMax, $busy, $script:minBuf.Count)
+    $script:minBuf.Clear()
+}
+
+function Invoke-SampleTick {
+    $now = Get-Date
+    if (($now - $script:lastSampleAt).TotalSeconds -lt 55) { return }
+    $script:lastSampleAt = $now
+    try {
+        $hourKey = $now.ToString('yyyy-MM-ddTHH:00')
+        if ($script:bufHourKey -and $hourKey -ne $script:bufHourKey) { Save-HourRollup }
+        $script:bufHourKey = $hourKey
+        $s = Get-QuickSample
+        [void]$script:minBuf.Add($s)
+        $day = $now.ToString('yyyy-MM-dd')
+        $epoch = [int][double]((Get-Date).ToUniversalTime() - [datetime]'1970-01-01').TotalSeconds
+        Add-Content -Path (Join-Path $HistDir "raw-$day.csv") -Value ("{0},{1},{2},{3},{4}" -f $epoch, $s.cpu, $(if ($null -ne $s.gpu) { $s.gpu } else { '' }), $s.memPct, $(if ($null -ne $s.vramPct) { $s.vramPct } else { '' }))
+        if ($script:lastPruneDay -ne $day) {
+            $script:lastPruneDay = $day
+            Get-ChildItem $HistDir -Filter 'raw-*.csv' -ErrorAction SilentlyContinue |
+                Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-14) } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+    } catch { Write-DashLog ("sample error: " + $_.Exception.Message) }
+}
+
+function Read-HourRecords {
+    $recs = New-Object System.Collections.ArrayList
+    if (Test-Path $HourlyCsv) {
+        foreach ($line in [System.IO.File]::ReadAllLines($HourlyCsv)) {
+            $p = $line -split ','
+            if ($p.Count -ge 6) {
+                [void]$recs.Add([pscustomobject]@{
+                    hour = $p[0]
+                    cpu = [double]$p[1]
+                    gpu = $(if ($p[2] -ne '') { [double]$p[2] } else { $null })
+                    gpuMax = $(if ($p[3] -ne '') { [double]$p[3] } else { $null })
+                    busyMin = [int]$p[4]
+                    samples = [int]$p[5]
+                })
+            }
+        }
+    }
+    if ($script:minBuf.Count -and $script:bufHourKey) {
+        $gpuVals = @($script:minBuf | Where-Object { $null -ne $_.gpu })
+        [void]$recs.Add([pscustomobject]@{
+            hour = $script:bufHourKey
+            cpu = [math]::Round(($script:minBuf | Measure-Object -Property cpu -Average).Average, 1)
+            gpu = $(if ($gpuVals.Count) { [math]::Round(($gpuVals | Measure-Object -Property gpu -Average).Average, 1) } else { $null })
+            gpuMax = $(if ($gpuVals.Count) { ($gpuVals | Measure-Object -Property gpu -Maximum).Maximum } else { $null })
+            busyMin = @($script:minBuf | Where-Object { ($null -ne $_.gpu -and $_.gpu -ge $config.busyGpuPct) -or ($_.cpu -ge $config.busyCpuPct) }).Count
+            samples = $script:minBuf.Count
+        })
+    }
+    return ,$recs
+}
+
+function Get-IsoWeekKey([datetime]$d) {
+    $thursday = $d.AddDays(3 - ((([int]$d.DayOfWeek) + 6) % 7))
+    $cal = [System.Globalization.CultureInfo]::InvariantCulture.Calendar
+    $week = $cal.GetWeekOfYear($thursday, [System.Globalization.CalendarWeekRule]::FirstFourDayWeek, [DayOfWeek]::Monday)
+    return ('{0}-W{1:d2}' -f $thursday.Year, $week)
+}
+
+function Get-History([string]$period) {
+    $recs = Read-HourRecords
+    $limit = 30
+    $keyFn = { param($r, $d) $r.hour.Substring(0, 10) }
+    switch ($period) {
+        'hourly'  { $limit = 48; $keyFn = { param($r, $d) $r.hour } }
+        'daily'   { $limit = 30; $keyFn = { param($r, $d) $r.hour.Substring(0, 10) } }
+        'weekly'  { $limit = 26; $keyFn = { param($r, $d) Get-IsoWeekKey $d } }
+        'monthly' { $limit = 12; $keyFn = { param($r, $d) $r.hour.Substring(0, 7) } }
+    }
+    $groups = [ordered]@{}
+    foreach ($r in $recs) {
+        $d = [datetime]::ParseExact($r.hour, 'yyyy-MM-ddTHH:00', $null)
+        $k = & $keyFn $r $d
+        if (-not $groups.Contains($k)) {
+            $groups[$k] = @{ busyMin = 0; samples = 0; cpuW = 0.0; gpuW = 0.0; gpuSamples = 0; gpuMax = $null; hours = 0 }
+        }
+        $g = $groups[$k]
+        $g.busyMin += $r.busyMin
+        $g.samples += $r.samples
+        $g.hours += 1
+        $g.cpuW += $r.cpu * $r.samples
+        if ($null -ne $r.gpu) {
+            $g.gpuW += $r.gpu * $r.samples
+            $g.gpuSamples += $r.samples
+            if ($null -eq $g.gpuMax -or $r.gpuMax -gt $g.gpuMax) { $g.gpuMax = $r.gpuMax }
+        }
+    }
+    $keys = @($groups.Keys)
+    if ($keys.Count -gt $limit) { $keys = $keys[($keys.Count - $limit)..($keys.Count - 1)] }
+    $buckets = @()
+    foreach ($k in $keys) {
+        $g = $groups[$k]
+        $buckets += @{
+            t = $k
+            busyMin = $g.busyMin
+            hoursRecorded = $g.hours
+            avgCpu = $(if ($g.samples) { [math]::Round($g.cpuW / $g.samples, 1) } else { $null })
+            avgGpu = $(if ($g.gpuSamples) { [math]::Round($g.gpuW / $g.gpuSamples, 1) } else { $null })
+            maxGpu = $g.gpuMax
+        }
+    }
+    return @{
+        period = $period
+        busyRule = @{ gpuPct = $config.busyGpuPct; cpuPct = $config.busyCpuPct }
+        buckets = $buckets
+    }
+}
+
 # ---- HTTP server ----
 $listener = New-Object System.Net.HttpListener
 $prefix = "http://127.0.0.1:$($config.port)/"
@@ -201,91 +351,110 @@ function Send-Json($ctx, [int]$code, $obj) {
     $ctx.Response.Close()
 }
 
+function Invoke-HandleRequest($ctx) {
+    $req = $ctx.Request
+    $res = $ctx.Response
+
+    $origin = $req.Headers['Origin']
+    if (Test-AllowedOrigin $origin) {
+        $res.Headers.Add('Access-Control-Allow-Origin', $origin)
+        $res.Headers.Add('Vary', 'Origin')
+    }
+
+    if ($req.HttpMethod -eq 'OPTIONS') {
+        $res.Headers.Add('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
+        $res.Headers.Add('Access-Control-Allow-Headers', 'Content-Type, X-Dash-Token')
+        $res.Headers.Add('Access-Control-Max-Age', '86400')
+        # Chrome Private Network Access: public page -> 100.x address needs this
+        if ($req.Headers['Access-Control-Request-Private-Network'] -eq 'true') {
+            $res.Headers.Add('Access-Control-Allow-Private-Network', 'true')
+        }
+        $res.StatusCode = 204
+        $res.Close()
+        return
+    }
+
+    $path = $req.Url.AbsolutePath
+    $body = $null
+    if ($req.HasEntityBody) {
+        $reader = New-Object System.IO.StreamReader($req.InputStream, $req.ContentEncoding)
+        $raw = $reader.ReadToEnd()
+        if ($raw) { try { $body = $raw | ConvertFrom-Json } catch {} }
+    }
+
+    $needsAuth = ($req.HttpMethod -eq 'POST' -or $req.HttpMethod -eq 'DELETE')
+    if ($needsAuth) {
+        $given = $req.Headers['X-Dash-Token']
+        if (-not $token -or $given -ne $token) {
+            Send-Json $ctx 401 @{ error = 'Missing or wrong X-Dash-Token.' }
+            return
+        }
+    }
+
+    switch -Regex ("$($req.HttpMethod) $path") {
+        '^GET /api/ping$'   { Send-Json $ctx 200 @{ ok = $true } }
+        '^GET /api/status$' { Send-Json $ctx 200 (Get-StatusObject) }
+        '^GET /api/history$' {
+            $period = "$($req.QueryString['period'])".ToLower()
+            if (@('hourly','daily','weekly','monthly') -notcontains $period) { $period = 'daily' }
+            Send-Json $ctx 200 (Get-History $period)
+        }
+        '^GET /api/keys$'   { Send-Json $ctx 200 @{ keys = (Read-AuthorizedKeys) } }
+        '^POST /api/keys$'  {
+            if (-not $body -or -not $body.key) { Send-Json $ctx 400 @{ error = 'Body must be JSON: {"key":"ssh-ed25519 AAAA... comment"}' } }
+            else {
+                $r = Add-AuthorizedKey ([string]$body.key)
+                if ($r.ok) { Send-Json $ctx 200 $r } else { Send-Json $ctx 400 $r }
+            }
+        }
+        '^DELETE /api/keys$' {
+            if (-not $body -or -not $body.fingerprint) { Send-Json $ctx 400 @{ error = 'Body must be JSON: {"fingerprint":"SHA256:..."}' } }
+            else {
+                $r = Remove-AuthorizedKey ([string]$body.fingerprint)
+                if ($r.ok) { Send-Json $ctx 200 $r } else { Send-Json $ctx 400 $r }
+            }
+        }
+        '^GET /(index\.html)?$' {
+            $ui = Get-UiFile 'index.html' 'text/html; charset=utf-8'
+            if ($ui) {
+                $res.ContentType = $ui.contentType
+                $res.OutputStream.Write($ui.bytes, 0, $ui.bytes.Length)
+                $res.Close()
+            } else {
+                $msg = [System.Text.Encoding]::UTF8.GetBytes("ServerDash agent $AgentVersion on $env:COMPUTERNAME (dashboard UI unavailable: no internet access to $PagesBase)")
+                $res.ContentType = 'text/plain; charset=utf-8'
+                $res.OutputStream.Write($msg, 0, $msg.Length)
+                $res.Close()
+            }
+        }
+        '^GET /servers\.json$' {
+            $ui = Get-UiFile 'servers.json' 'application/json; charset=utf-8'
+            if ($ui) {
+                $res.ContentType = $ui.contentType
+                $res.OutputStream.Write($ui.bytes, 0, $ui.bytes.Length)
+                $res.Close()
+            } else { Send-Json $ctx 502 @{ error = 'servers.json unavailable' } }
+        }
+        default { Send-Json $ctx 404 @{ error = 'Not found.' } }
+    }
+}
+
+Invoke-SampleTick
+$script:pending = $listener.BeginGetContext($null, $null)
 while ($listener.IsListening) {
     try {
-        $ctx = $listener.GetContext()
-        $req = $ctx.Request
-        $res = $ctx.Response
-
-        $origin = $req.Headers['Origin']
-        if (Test-AllowedOrigin $origin) {
-            $res.Headers.Add('Access-Control-Allow-Origin', $origin)
-            $res.Headers.Add('Vary', 'Origin')
-        }
-
-        if ($req.HttpMethod -eq 'OPTIONS') {
-            $res.Headers.Add('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
-            $res.Headers.Add('Access-Control-Allow-Headers', 'Content-Type, X-Dash-Token')
-            $res.Headers.Add('Access-Control-Max-Age', '86400')
-            # Chrome Private Network Access: public page -> 100.x address needs this
-            if ($req.Headers['Access-Control-Request-Private-Network'] -eq 'true') {
-                $res.Headers.Add('Access-Control-Allow-Private-Network', 'true')
+        Invoke-SampleTick
+        if ($script:pending.AsyncWaitHandle.WaitOne(1000)) {
+            $ctx = $listener.EndGetContext($script:pending)
+            $script:pending = $listener.BeginGetContext($null, $null)
+            try { Invoke-HandleRequest $ctx } catch {
+                Write-DashLog ("request error: " + $_.Exception.Message)
+                try { $ctx.Response.Close() } catch {}
             }
-            $res.StatusCode = 204
-            $res.Close()
-            continue
-        }
-
-        $path = $req.Url.AbsolutePath
-        $body = $null
-        if ($req.HasEntityBody) {
-            $reader = New-Object System.IO.StreamReader($req.InputStream, $req.ContentEncoding)
-            $raw = $reader.ReadToEnd()
-            if ($raw) { try { $body = $raw | ConvertFrom-Json } catch {} }
-        }
-
-        $needsAuth = ($req.HttpMethod -eq 'POST' -or $req.HttpMethod -eq 'DELETE')
-        if ($needsAuth) {
-            $given = $req.Headers['X-Dash-Token']
-            if (-not $token -or $given -ne $token) {
-                Send-Json $ctx 401 @{ error = 'Missing or wrong X-Dash-Token.' }
-                continue
-            }
-        }
-
-        switch -Regex ("$($req.HttpMethod) $path") {
-            '^GET /api/ping$'   { Send-Json $ctx 200 @{ ok = $true } }
-            '^GET /api/status$' { Send-Json $ctx 200 (Get-StatusObject) }
-            '^GET /api/keys$'   { Send-Json $ctx 200 @{ keys = (Read-AuthorizedKeys) } }
-            '^POST /api/keys$'  {
-                if (-not $body -or -not $body.key) { Send-Json $ctx 400 @{ error = 'Body must be JSON: {"key":"ssh-ed25519 AAAA... comment"}' } }
-                else {
-                    $r = Add-AuthorizedKey ([string]$body.key)
-                    if ($r.ok) { Send-Json $ctx 200 $r } else { Send-Json $ctx 400 $r }
-                }
-            }
-            '^DELETE /api/keys$' {
-                if (-not $body -or -not $body.fingerprint) { Send-Json $ctx 400 @{ error = 'Body must be JSON: {"fingerprint":"SHA256:..."}' } }
-                else {
-                    $r = Remove-AuthorizedKey ([string]$body.fingerprint)
-                    if ($r.ok) { Send-Json $ctx 200 $r } else { Send-Json $ctx 400 $r }
-                }
-            }
-            '^GET /(index\.html)?$' {
-                $ui = Get-UiFile 'index.html' 'text/html; charset=utf-8'
-                if ($ui) {
-                    $res.ContentType = $ui.contentType
-                    $res.OutputStream.Write($ui.bytes, 0, $ui.bytes.Length)
-                    $res.Close()
-                } else {
-                    $msg = [System.Text.Encoding]::UTF8.GetBytes("ServerDash agent $AgentVersion on $env:COMPUTERNAME (dashboard UI unavailable: no internet access to $PagesBase)")
-                    $res.ContentType = 'text/plain; charset=utf-8'
-                    $res.OutputStream.Write($msg, 0, $msg.Length)
-                    $res.Close()
-                }
-            }
-            '^GET /servers\.json$' {
-                $ui = Get-UiFile 'servers.json' 'application/json; charset=utf-8'
-                if ($ui) {
-                    $res.ContentType = $ui.contentType
-                    $res.OutputStream.Write($ui.bytes, 0, $ui.bytes.Length)
-                    $res.Close()
-                } else { Send-Json $ctx 502 @{ error = 'servers.json unavailable' } }
-            }
-            default { Send-Json $ctx 404 @{ error = 'Not found.' } }
         }
     } catch {
-        Write-DashLog ("request error: " + $_.Exception.Message)
-        try { $ctx.Response.Close() } catch {}
+        Write-DashLog ("loop error: " + $_.Exception.Message)
+        try { $script:pending = $listener.BeginGetContext($null, $null) } catch {}
+        Start-Sleep -Seconds 1
     }
 }
