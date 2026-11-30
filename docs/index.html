@@ -122,6 +122,25 @@ a { color: var(--accent); }
 <div class="grid" id="grid"></div>
 
 <section class="setup">
+  <h2>Connect a client (your laptop)</h2>
+  <div class="setupbox">
+    <ol>
+      <li>On the laptop, open PowerShell and run (it joins Tailscale, creates an SSH key, registers it on the
+          servers &mdash; you'll be asked for the fleet token &mdash; and installs the <strong>fleet</strong> command):</li>
+    </ol>
+    <div class="cmd" id="cmd0">irm https://skkkumar.github.io/server-dashboard/client-setup.ps1 | iex<button class="btn" data-copy="cmd0">Copy</button></div>
+    <ol start="2">
+      <li>Then, from a new PowerShell window, drive the servers:</li>
+    </ol>
+    <div class="cmd" id="cmd0b">fleet status                          # live load of every server
+fleet run auto nvidia-smi             # run on the least-busy GPU server
+fleet run finland-pc whoami           # run on a specific one
+fleet push india-pc .\scene.zip work/ # send files
+fleet pull india-pc work/out.mp4 .    # fetch results<button class="btn" data-copy="cmd0b">Copy</button></div>
+  </div>
+</section>
+
+<section class="setup">
   <h2>Add a new server</h2>
   <div class="setupbox">
     <ol>

@@ -11,6 +11,16 @@ A tiny fleet dashboard for Windows servers on a Tailscale tailnet.
   brand-new Windows machine: OpenSSH server + fleet key, firewall, Fast Startup off,
   Tailscale, agent, `tailscale serve`.
 
+## Connect a client (laptop)
+
+```powershell
+irm https://skkkumar.github.io/server-dashboard/client-setup.ps1 | iex
+```
+
+Joins Tailscale, creates `~/.ssh/id_ed25519_fleet`, registers it on the servers via the agent
+API (needs the fleet token), writes SSH aliases, and installs the `fleet` command:
+`fleet status`, `fleet run <server|auto> <cmd>`, `fleet push/pull <server> <path>`.
+
 ## Add a machine
 
 ```powershell

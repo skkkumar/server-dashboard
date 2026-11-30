@@ -1,4 +1,4 @@
 [
-  { "name": "india-pc",   "dns": "india-pc.tail07bd7c.ts.net",   "location": "Chennai, India", "notes": "RTX 3080 Ti" },
-  { "name": "finland-pc", "dns": "finland-pc.tail07bd7c.ts.net", "location": "Finland",        "notes": "" }
+  { "name": "india-pc",   "dns": "india-pc.tail07bd7c.ts.net",   "user": "srira", "location": "Chennai, India", "notes": "RTX 3080 Ti" },
+  { "name": "finland-pc", "dns": "finland-pc.tail07bd7c.ts.net", "user": "devan", "location": "Finland",        "notes": "RTX 4090" }
 ]
