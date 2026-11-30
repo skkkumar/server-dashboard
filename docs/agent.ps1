@@ -177,6 +177,10 @@ while ($listener.IsListening) {
             $res.Headers.Add('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
             $res.Headers.Add('Access-Control-Allow-Headers', 'Content-Type, X-Dash-Token')
             $res.Headers.Add('Access-Control-Max-Age', '86400')
+            # Chrome Private Network Access: public page -> 100.x address needs this
+            if ($req.Headers['Access-Control-Request-Private-Network'] -eq 'true') {
+                $res.Headers.Add('Access-Control-Allow-Private-Network', 'true')
+            }
             $res.StatusCode = 204
             $res.Close()
             continue
