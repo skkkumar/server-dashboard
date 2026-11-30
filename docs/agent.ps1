@@ -116,7 +116,12 @@ function Get-StatusObject {
     $os = Get-CimInstance Win32_OperatingSystem
     $uptime = [int]((Get-Date) - $os.LastBootUpTime).TotalSeconds
     $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
-    $disk = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+    $disks = @()
+    foreach ($d in (Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3')) {
+        if ($d.Size -gt 0) {
+            $disks += @{ letter = $d.DeviceID; label = "$($d.VolumeName)"; totalGB = [math]::Round($d.Size / 1GB, 1); freeGB = [math]::Round($d.FreeSpace / 1GB, 1) }
+        }
+    }
     $sshd = Get-Service sshd -ErrorAction SilentlyContinue
     $gpus = @()
     if ($NvSmi) {
@@ -135,8 +140,7 @@ function Get-StatusObject {
         cpuPct       = if ($null -ne $cpu) { [int]$cpu } else { $null }
         memTotalMB   = [int]($os.TotalVisibleMemorySize / 1024)
         memFreeMB    = [int]($os.FreePhysicalMemory / 1024)
-        diskTotalGB  = [math]::Round($disk.Size / 1GB, 1)
-        diskFreeGB   = [math]::Round($disk.FreeSpace / 1GB, 1)
+        disks        = $disks
         gpus         = $gpus
         sshd         = if ($sshd) { "$($sshd.Status)" } else { 'absent' }
         agentVersion = $AgentVersion

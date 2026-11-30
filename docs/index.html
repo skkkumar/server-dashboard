@@ -217,7 +217,13 @@ async function poll(s) {
     const { data: d } = await api(s, '/api/status');
     pill(s, 'online', 'Online');
     const memUsed = d.memTotalMB - d.memFreeMB;
-    const diskUsed = d.diskTotalGB - d.diskFreeGB;
+    let diskHtml = '';
+    for (const dk of (d.disks || [])) {
+      const used = dk.totalGB - dk.freeGB;
+      diskHtml += `<div class="metric"><div class="label">Disk ${dk.letter}${dk.label ? ' · ' + dk.label : ''}</div>
+        <div class="value">${used.toFixed(0)} / ${dk.totalGB.toFixed(0)} GB</div>
+        <div class="meter"><i style="width:${(100*used/dk.totalGB).toFixed(0)}%"></i></div></div>`;
+    }
     let gpuHtml = '';
     for (const g of (d.gpus || [])) {
       gpuHtml += `<div class="gpu metrics">
@@ -236,8 +242,7 @@ async function poll(s) {
         <div class="meter"><i style="width:${d.cpuPct ?? 0}%"></i></div></div>
       <div class="metric"><div class="label">RAM</div><div class="value">${gb(memUsed)} / ${gb(d.memTotalMB)} GB</div>
         <div class="meter"><i style="width:${(100*memUsed/d.memTotalMB).toFixed(0)}%"></i></div></div>
-      <div class="metric"><div class="label">Disk C:</div><div class="value">${diskUsed.toFixed(0)} / ${d.diskTotalGB.toFixed(0)} GB</div>
-        <div class="meter"><i style="width:${(100*diskUsed/d.diskTotalGB).toFixed(0)}%"></i></div></div>
+      ${diskHtml}
       <div class="metric"><div class="label">OS</div><div class="value" style="font-size:12px">${d.os.replace('Microsoft ','')}</div></div>
     </div>${gpuHtml}`;
   } catch {
