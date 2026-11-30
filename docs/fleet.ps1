@@ -77,21 +77,22 @@ switch ($cmd) {
         if ($args.Count -lt 3) { throw 'Usage: fleet run <server|auto> <command...>' }
         $s = Resolve-Target ([string]$args[1])
         $remote = ($args[2..($args.Count-1)] | ForEach-Object { [string]$_ }) -join ' '
-        ssh -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new $s.name $remote
+        ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new $s.name $remote
+        if ($LASTEXITCODE -eq 255) { Write-Warning "SSH could not authenticate. Run client-setup.ps1 on this machine first (it registers this computer's key on the servers)." }
         exit $LASTEXITCODE
     }
     'push' {
         if ($args.Count -lt 3) { throw 'Usage: fleet push <server> <localPath> [remotePath]' }
         $s = Resolve-Target ([string]$args[1])
         $remotePath = if ($args.Count -ge 4) { [string]$args[3] } else { '.' }
-        scp -r -o ConnectTimeout=15 ([string]$args[2]) ("$($s.name):$remotePath")
+        scp -r -o BatchMode=yes -o ConnectTimeout=15 ([string]$args[2]) ("$($s.name):$remotePath")
         exit $LASTEXITCODE
     }
     'pull' {
         if ($args.Count -lt 3) { throw 'Usage: fleet pull <server> <remotePath> [localPath]' }
         $s = Resolve-Target ([string]$args[1])
         $localPath = if ($args.Count -ge 4) { [string]$args[3] } else { '.' }
-        scp -r -o ConnectTimeout=15 ("$($s.name):$([string]$args[2])") $localPath
+        scp -r -o BatchMode=yes -o ConnectTimeout=15 ("$($s.name):$([string]$args[2])") $localPath
         exit $LASTEXITCODE
     }
     default {

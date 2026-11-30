@@ -80,17 +80,26 @@ Invoke-WebRequest -UseBasicParsing -Uri "$Base/fleet.ps1" -OutFile (Join-Path $f
 $profilePath = $PROFILE.CurrentUserAllHosts
 if (-not $profilePath) { $profilePath = $PROFILE }
 if (-not (Test-Path $profilePath)) { New-Item -ItemType File -Path $profilePath -Force | Out-Null }
-$profileText = Get-Content $profilePath -Raw
-if ($profileText -notmatch 'function\s+fleet\b') {
+$profileText = ''
+$pt = Get-Content $profilePath -Raw
+if ($pt) { $profileText = [string]$pt }
+if ($profileText -notmatch 'function\s+fleet\s') {
     Add-Content -Path $profilePath -Value "`nfunction fleet { & (Join-Path `$HOME '.fleet\fleet.ps1') @args }"
     Write-Host "  'fleet' command added to your PowerShell profile (open a new PowerShell to use it)"
 } else { Write-Host "  'fleet' command already in profile" }
 
 Write-Host '==> Connectivity test' -ForegroundColor Cyan
 foreach ($s in $all) {
-    $who = ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new $s.name whoami 2>&1
-    if ($LASTEXITCODE -eq 0) { Write-Host "  $($s.name): OK ($who)" -ForegroundColor Green }
-    else { Write-Warning "  $($s.name): ssh failed - $who" }
+    try {
+        if ($PSVersionTable.PSVersion.Major -ge 6) {
+            $who = (ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new $s.name whoami 2>&1) -join ' '
+        } else {
+            # PS 5.1 turns native stderr into errors under -ErrorAction Stop; let cmd swallow stderr
+            $who = cmd /c "ssh -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=accept-new $($s.name) whoami 2>nul"
+        }
+        if ($LASTEXITCODE -eq 0) { Write-Host "  $($s.name): OK ($who)" -ForegroundColor Green }
+        else { Write-Warning "  $($s.name): ssh failed ($who)" }
+    } catch { Write-Warning "  $($s.name): ssh test error - $($_.Exception.Message)" }
 }
 
 Write-Host ''
