@@ -7,7 +7,7 @@ $BaseDir    = 'C:\ProgramData\ServerDash'
 $ConfigPath = Join-Path $BaseDir 'config.json'
 $TokenPath  = Join-Path $BaseDir 'token.txt'
 $LogPath    = Join-Path $BaseDir 'agent.log'
-$AgentVersion = '1.2.0'
+$AgentVersion = '1.3.0'
 $PagesBase  = 'https://skkkumar.github.io/server-dashboard'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
 
@@ -149,6 +149,112 @@ function Get-NvidiaSmiPath {
     return $null
 }
 $NvSmi = Get-NvidiaSmiPath
+
+# ---- fleet queue / builds / mail (MASTER_PLAN section 3 folder map) ----
+$WorkRoot = [Environment]::GetEnvironmentVariable('WORK_ROOT', 'Machine')
+if (-not $WorkRoot) { $WorkRoot = 'D:\' }
+$MachineName = $env:COMPUTERNAME
+try {
+    $mj = Get-Content (Join-Path $WorkRoot 'ops\machine.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+    if ($mj.name) { $MachineName = [string]$mj.name }
+} catch {}
+
+function Get-JobSummary([System.IO.FileInfo]$f) {
+    $o = @{ file = $f.Name; mtime = $f.LastWriteTime.ToUniversalTime().ToString('o') }
+    try {
+        $j = Get-Content $f.FullName -Raw | ConvertFrom-Json
+        foreach ($k in @('id', 'project', 'type', 'priority', 'gpu_gb', 'created', 'attempts', 'from')) {
+            if ($null -ne $j.$k) { $o[$k] = $j.$k }
+        }
+    } catch {}
+    return $o
+}
+
+function Get-QueueObject {
+    $qdir = Join-Path $WorkRoot 'queue'
+    $out = @{
+        host   = $MachineName
+        time   = (Get-Date).ToUniversalTime().ToString('o')
+        paused = (Test-Path (Join-Path $qdir 'paused.flag'))
+    }
+    foreach ($state in @('pending', 'running')) {
+        $jobs = @()
+        $dir = Join-Path $qdir $state
+        if (Test-Path $dir) {
+            foreach ($f in @(Get-ChildItem $dir -Filter *.json -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+                $jobs += Get-JobSummary $f
+            }
+        }
+        $out[$state] = $jobs
+    }
+    foreach ($state in @('done', 'failed')) {
+        $cnt = 0; $recent = @()
+        $dir = Join-Path $qdir $state
+        if (Test-Path $dir) {
+            $files = @(Get-ChildItem $dir -Filter *.json -File -ErrorAction SilentlyContinue | Sort-Object Name)
+            $cnt = $files.Count
+            foreach ($f in @($files | Select-Object -Last 3)) { $recent += Get-JobSummary $f }
+        }
+        $out[$state + 'Count'] = $cnt
+        $out[$state + 'Recent'] = $recent
+    }
+    $builds = @()
+    $bdir = Join-Path $WorkRoot 'builds'
+    if (Test-Path $bdir) {
+        foreach ($d in @(Get-ChildItem $bdir -Directory -ErrorAction SilentlyContinue)) {
+            $apk = Join-Path $d.FullName 'latest.apk'
+            if (Test-Path $apk) {
+                $fi = Get-Item $apk
+                $builds += @{ project = $d.Name; sizeMB = [math]::Round($fi.Length / 1MB, 1); builtAt = $fi.LastWriteTime.ToUniversalTime().ToString('o') }
+            }
+        }
+    }
+    $out['builds'] = $builds
+    $mail = @{}
+    foreach ($mb in @('to-india', 'to-finland', 'to-chat')) {
+        $d = Join-Path $WorkRoot ('mail\' + $mb)
+        $mail[$mb] = if (Test-Path $d) { @(Get-ChildItem $d -Filter *.md -File -ErrorAction SilentlyContinue).Count } else { 0 }
+    }
+    $out['mail'] = $mail
+    return $out
+}
+
+function New-QueueJob($body) {
+    if (-not $body) { return @{ ok = $false; error = 'Body must be JSON.' } }
+    foreach ($k in @('project', 'command')) {
+        if (-not $body.$k) { return @{ ok = $false; error = "Missing field: $k" } }
+    }
+    $proj = "$($body.project)" -replace '[^A-Za-z0-9\-]', ''
+    if (-not $proj) { return @{ ok = $false; error = 'Bad project name.' } }
+    $type = "$($body.type)" -replace '[^A-Za-z0-9\-]', ''
+    if (@('generate', 'train', 'render', 'build', 'other') -notcontains $type) { $type = 'other' }
+    $priority = "$($body.priority)".ToLower()
+    if (@('urgent', 'normal', 'backlog') -notcontains $priority) { $priority = 'normal' }
+    $gpu = 0
+    try { $gpu = [int]$body.gpu_gb } catch {}
+    $pend = Join-Path $WorkRoot 'queue\pending'
+    if (-not (Test-Path $pend)) { return @{ ok = $false; error = "No queue on this machine ($pend missing)." } }
+    $assetsDirName = if ($MachineName -eq 'finland-pc') { 'assets' } else { 'assets-local' }
+    $stamp = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + ('{0:x4}' -f (Get-Random -Maximum 65536))
+    $job = @{
+        id       = ('{0}-{1}-{2}' -f $stamp, $proj, $type)
+        project  = $proj
+        type     = $type
+        command  = [string]$body.command
+        folder   = if ($body.folder) { [string]$body.folder } else { Join-Path $WorkRoot ('Projects\' + $proj) }
+        gpu_gb   = $gpu
+        priority = $priority
+        output   = if ($body.output) { [string]$body.output } else { Join-Path $WorkRoot ($assetsDirName + '\' + $proj) }
+        created  = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+        from     = 'dashboard@' + $MachineName
+        attempts = 0
+    }
+    $name = '{0}_{1}_{2}_{3}.json' -f $stamp, $priority, $proj, $type
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText((Join-Path $pend $name), ($job | ConvertTo-Json), $enc)
+    Write-DashLog ("job submitted via API: " + $name)
+    return @{ ok = $true; file = $name; id = $job.id }
+}
 
 function Get-StatusObject {
     $os = Get-CimInstance Win32_OperatingSystem
@@ -399,6 +505,11 @@ function Invoke-HandleRequest($ctx) {
             if (@('hourly','daily','weekly','monthly') -notcontains $period) { $period = 'daily' }
             Send-Json $ctx 200 (Get-History $period)
         }
+        '^GET /api/queue$'  { Send-Json $ctx 200 (Get-QueueObject) }
+        '^POST /api/submit$' {
+            $r = New-QueueJob $body
+            if ($r.ok) { Send-Json $ctx 200 $r } else { Send-Json $ctx 400 $r }
+        }
         '^GET /api/keys$'   { Send-Json $ctx 200 @{ keys = (Read-AuthorizedKeys) } }
         '^POST /api/keys$'  {
             if (-not $body -or -not $body.key) { Send-Json $ctx 400 @{ error = 'Body must be JSON: {"key":"ssh-ed25519 AAAA... comment"}' } }
@@ -426,6 +537,14 @@ function Invoke-HandleRequest($ctx) {
                 $res.OutputStream.Write($msg, 0, $msg.Length)
                 $res.Close()
             }
+        }
+        '^GET /fleet3d\.html$' {
+            $ui = Get-UiFile 'fleet3d.html' 'text/html; charset=utf-8'
+            if ($ui) {
+                $res.ContentType = $ui.contentType
+                $res.OutputStream.Write($ui.bytes, 0, $ui.bytes.Length)
+                $res.Close()
+            } else { Send-Json $ctx 502 @{ error = 'fleet3d.html unavailable' } }
         }
         '^GET /servers\.json$' {
             $ui = Get-UiFile 'servers.json' 'application/json; charset=utf-8'

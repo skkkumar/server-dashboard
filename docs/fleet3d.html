@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>Fleet 3D</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0b0e14; color: #e8edf7;
+    font: 14px/1.45 "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+  #scene { position: fixed; inset: 0; }
+  .card { background: rgba(16,20,30,.82); border: 1px solid #232b3d; border-radius: 10px;
+    backdrop-filter: blur(6px); }
+  #hud { position: fixed; top: 10px; left: 10px; padding: 10px 14px; max-width: 94vw; z-index: 5; }
+  #hud .pc { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #hud .name { font-weight: 600; }
+  #hud .off { color: #ff6b6b; font-weight: 600; }
+  #hud .dim { color: #8d99b5; }
+  #topright { position: fixed; top: 10px; right: 10px; z-index: 5; display: flex; gap: 8px; }
+  button, .btn { background: #1d2740; color: #e8edf7; border: 1px solid #31405f; border-radius: 8px;
+    padding: 7px 14px; font: inherit; cursor: pointer; text-decoration: none; }
+  button:hover, .btn:hover { background: #253354; }
+  #panel { position: fixed; right: 10px; top: 56px; width: 330px; max-width: 94vw; max-height: 82vh;
+    overflow: auto; padding: 14px; z-index: 6; display: none; }
+  #panel h3 { margin: 0 0 10px; font-size: 15px; }
+  #panel label { display: block; margin: 8px 0 3px; color: #8d99b5; font-size: 12px; }
+  #panel input, #panel select, #panel textarea { width: 100%; box-sizing: border-box;
+    background: #10141e; color: #e8edf7; border: 1px solid #31405f; border-radius: 6px;
+    padding: 6px 8px; font: inherit; }
+  #panel textarea { height: 64px; font-family: Consolas, monospace; font-size: 12px; }
+  #panel .row { display: flex; gap: 8px; }
+  #panel .row > div { flex: 1; }
+  #msg { margin-top: 8px; font-size: 12px; min-height: 16px; }
+  #msg.ok { color: #51d88a; } #msg.err { color: #ff6b6b; }
+  @media (max-width: 560px) { #hud { font-size: 12px; padding: 8px 10px; } }
+</style>
+</head>
+<body>
+<div id="scene"></div>
+<div id="hud" class="card">loading fleet&hellip;</div>
+<div id="topright">
+  <button id="submitBtn">Submit job</button>
+  <a class="btn" href="./">Dashboard</a>
+</div>
+<div id="panel" class="card">
+  <h3>Submit a job</h3>
+  <label>Preset</label>
+  <select id="preset">
+    <option value="">custom&hellip;</option>
+    <option value="PetMyDog">Build PetMyDog (india)</option>
+    <option value="HundredthYear">Build HundredthYear (finland)</option>
+  </select>
+  <label>Project</label>
+  <input id="project" placeholder="PetMyDog">
+  <div class="row">
+    <div><label>Type</label>
+      <select id="type"><option>build</option><option>generate</option><option>train</option><option>render</option><option selected>other</option></select></div>
+    <div><label>Priority</label>
+      <select id="priority"><option>urgent</option><option selected>normal</option><option>backlog</option></select></div>
+  </div>
+  <label>Command (PowerShell)</label>
+  <textarea id="command" placeholder="& 'D:\ops\scripts\build-project.ps1' -Project PetMyDog"></textarea>
+  <div class="row">
+    <div><label>GPU GB</label><input id="gpu" type="number" value="0" min="0" max="24"></div>
+    <div><label>Run on</label>
+      <select id="target"><option value="auto" selected>auto</option></select></div>
+  </div>
+  <label>Dashboard token</label>
+  <input id="token" type="password" placeholder="X-Dash-Token" autocomplete="off">
+  <div style="margin-top:12px; display:flex; gap:8px;">
+    <button id="sendBtn" style="flex:1">Submit</button>
+    <button id="closeBtn">Close</button>
+  </div>
+  <div id="msg"></div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ---------- fleet data ----------
+const PCS = [];          // { name, base, status, queue, offline, group:{...} }
+const hud = document.getElementById('hud');
+
+async function loadServers() {
+  const r = await fetch('./servers.json', { cache: 'no-store' });
+  const list = await r.json();
+  for (const s of list) PCS.push({ name: s.name, base: 'https://' + s.dns, notes: s.notes || '',
+    status: null, queue: null, offline: true });
+}
+
+async function poll(kind) {
+  await Promise.all(PCS.map(async pc => {
+    try {
+      const r = await fetch(pc.base + '/api/' + kind, { cache: 'no-store' });
+      if (!r.ok) throw new Error(r.status);
+      pc[kind] = await r.json();
+      pc.offline = false;
+      pc.lastOk = new Date();
+    } catch (e) {
+      if (kind === 'status') pc.offline = true;
+    }
+  }));
+  renderHud();
+  for (const pc of PCS) updatePcGroup(pc);
+}
+
+function gb(mb) { return (mb / 1024).toFixed(1); }
+
+function renderHud() {
+  hud.innerHTML = PCS.map(pc => {
+    const s = pc.status, q = pc.queue;
+    if (pc.offline || !s) return `<div class="pc"><span class="name">${pc.name}</span> <span class="off">OFFLINE</span></div>`;
+    const g = (s.gpus && s.gpus[0]) || null;
+    const gpuTxt = g ? `GPU ${g.utilPct}% &middot; ${gb(g.memUsedMB)}/${gb(g.memTotalMB)} GB &middot; ${g.tempC}&deg;C` : 'no GPU';
+    let qTxt = '';
+    if (q) {
+      const run = q.running.length ? `run <b>${q.running.length}</b>` : 'run 0';
+      qTxt = ` &middot; pend ${q.pending.length} &middot; ${run} &middot; fail ${q.failedCount}` +
+        (q.paused ? ' &middot; <span class="off">PAUSED</span>' : '') +
+        ` &middot; mail ${q.mail['to-chat']}&rarr;chat`;
+    }
+    return `<div class="pc"><span class="name">${pc.name}</span> <span class="dim">${pc.notes}</span> &middot; ` +
+      `${gpuTxt} &middot; CPU ${s.cpuPct}%${qTxt}</div>`;
+  }).join('');
+}
+
+// ---------- three.js scene ----------
+let renderer, scene, camera, controls, clock;
+const linkPulses = [];
+
+function makeLabel(px, w, h) {
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d');
+  const tex = new THREE.CanvasTexture(cv);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false }));
+  sp.scale.set(w / 100, h / 100, 1);
+  sp.userData.draw = (lines, color = '#e8edf7') => {
+    ctx.clearRect(0, 0, w, h);
+    ctx.font = px + 'px "Segoe UI", sans-serif';
+    ctx.textAlign = 'center'; ctx.fillStyle = color;
+    const arr = Array.isArray(lines) ? lines : [lines];
+    arr.forEach((t, i) => ctx.fillText(t, w / 2, px * (i + 1) + i * 8));
+    tex.needsUpdate = true;
+  };
+  return sp;
+}
+
+function buildPcGroup(pc, x) {
+  const g = new THREE.Group();
+  g.position.x = x;
+
+  const pad = new THREE.Mesh(
+    new THREE.CylinderGeometry(3.4, 3.6, 0.18, 48),
+    new THREE.MeshStandardMaterial({ color: 0x161d2e, roughness: 0.9 }));
+  pad.position.y = 0.09;
+  g.add(pad);
+
+  const towerMat = new THREE.MeshStandardMaterial({ color: 0x2f6fb8, roughness: 0.4,
+    emissive: 0x11253d, emissiveIntensity: 0.8 });
+  const tower = new THREE.Mesh(new THREE.BoxGeometry(1.7, 1, 1.7), towerMat);
+  tower.position.set(0, 0.68, -1.2);
+  g.add(tower);
+
+  // vram + cpu pillars (outline + fill)
+  const pillars = {};
+  [['vram', 1.6, 0x27c2a5], ['cpu', 2.5, 0x8d7bff]].forEach(([key, px, color]) => {
+    const outline = new THREE.Mesh(new THREE.BoxGeometry(0.5, 3, 0.5),
+      new THREE.MeshStandardMaterial({ color: 0x1a2232, transparent: true, opacity: 0.5, roughness: 0.8 }));
+    outline.position.set(px, 1.68, -1.2);
+    const fill = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1, 0.42),
+      new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.25, roughness: 0.4 }));
+    fill.position.set(px, 0.2, -1.2);
+    g.add(outline, fill);
+    pillars[key] = fill;
+  });
+
+  // beacon (paused / failed warning)
+  const beacon = new THREE.Mesh(new THREE.SphereGeometry(0.22, 16, 16),
+    new THREE.MeshStandardMaterial({ color: 0xff4455, emissive: 0xff2233, emissiveIntensity: 1.2 }));
+  beacon.visible = false;
+  g.add(beacon);
+
+  // pending job cubes (pool of 10)
+  const pendCubes = [];
+  const pendMat = new THREE.MeshStandardMaterial({ color: 0xf7b955, emissive: 0x5a3c08, roughness: 0.5 });
+  for (let i = 0; i < 10; i++) {
+    const c = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.42, 0.42), pendMat);
+    const col = i % 5, row = Math.floor(i / 5);
+    c.position.set(-1.4 + col * 0.7, 0.4 + row * 0.62, 1.6);
+    c.visible = false;
+    g.add(c); pendCubes.push(c);
+  }
+
+  // running job cube
+  const runCube = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.8, 0.8),
+    new THREE.MeshStandardMaterial({ color: 0x51d88a, emissive: 0x1d7a46, emissiveIntensity: 0.8, roughness: 0.3 }));
+  runCube.position.set(0, 2.2, 1.2);
+  runCube.visible = false;
+  g.add(runCube);
+
+  const nameLb = makeLabel(46, 560, 70);
+  nameLb.position.set(0, 4.6, -1.2);
+  nameLb.userData.draw(pc.name);
+  const infoLb = makeLabel(30, 560, 120);
+  infoLb.position.set(0, 3.9, -1.2);
+  const footLb = makeLabel(28, 640, 80);
+  footLb.position.set(0, -0.35, 2.6);
+  g.add(nameLb, infoLb, footLb);
+
+  scene.add(g);
+  pc.group = { root: g, tower, towerMat, pillars, beacon, pendCubes, runCube, infoLb, footLb,
+    towerTargetH: 1, towerH: 1 };
+}
+
+function updatePcGroup(pc) {
+  if (!pc.group) return;
+  const G = pc.group, s = pc.status, q = pc.queue;
+  if (pc.offline || !s) {
+    G.towerMat.color.set(0x3a4252); G.towerMat.emissive.set(0x11131a);
+    G.infoLb.userData.draw(['offline', ''], '#ff6b6b');
+    return;
+  }
+  const g0 = (s.gpus && s.gpus[0]) || null;
+  const util = g0 ? g0.utilPct : 0;
+  const vramF = g0 ? Math.min(1, g0.memUsedMB / Math.max(1, g0.memTotalMB)) : 0;
+  G.towerTargetH = 1 + 2.8 * (util / 100);
+  // color: calm blue -> hot orange with load
+  const c = new THREE.Color(0x2f6fb8).lerp(new THREE.Color(0xf2772e), util / 100);
+  G.towerMat.color.copy(c);
+  G.towerMat.emissive.copy(c.clone().multiplyScalar(0.35));
+  // pillars
+  const setFill = (m, f) => { const h = Math.max(0.04, 3 * f); m.scale.y = h; m.position.y = 0.18 + h / 2; };
+  setFill(G.pillars.vram, vramF);
+  setFill(G.pillars.cpu, Math.min(1, (s.cpuPct || 0) / 100));
+  G.infoLb.userData.draw([
+    g0 ? `GPU ${util}%  VRAM ${gb(g0.memUsedMB)}/${gb(g0.memTotalMB)} GB` : 'no GPU',
+    `CPU ${s.cpuPct}%  up ${(s.uptimeSec / 3600).toFixed(1)} h`
+  ], '#aab8d8');
+  if (q) {
+    const n = q.pending.length;
+    G.pendCubes.forEach((cb, i) => cb.visible = i < Math.min(n, 10));
+    G.runCube.visible = q.running.length > 0;
+    G.beacon.visible = q.paused;
+    const builds = q.builds.map(b => `${b.project} ${b.sizeMB >= 100 ? Math.round(b.sizeMB) : b.sizeMB} MB`).join('  ');
+    G.footLb.userData.draw([
+      `pending ${n}  running ${q.running.length}  done ${q.doneCount}  failed ${q.failedCount}` + (q.paused ? '  PAUSED' : ''),
+      builds || 'no builds yet'
+    ], q.paused ? '#ff8899' : '#8d99b5');
+  }
+}
+
+function initScene() {
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setPixelRatio(Math.min(2, window.devicePixelRatio));
+  renderer.setSize(innerWidth, innerHeight);
+  document.getElementById('scene').appendChild(renderer.domElement);
+
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0b0e14);
+  scene.fog = new THREE.Fog(0x0b0e14, 22, 46);
+
+  camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 100);
+  camera.position.set(0, 7.5, 15);
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0, 1.6, 0);
+  controls.autoRotate = true;
+  controls.autoRotateSpeed = 0.6;
+  controls.enableDamping = true;
+  controls.maxPolarAngle = Math.PI * 0.49;
+  controls.minDistance = 6; controls.maxDistance = 30;
+
+  scene.add(new THREE.HemisphereLight(0xaac4ff, 0x0a0c12, 0.9));
+  const key = new THREE.DirectionalLight(0xffffff, 1.4);
+  key.position.set(6, 12, 8);
+  scene.add(key);
+
+  const grid = new THREE.GridHelper(44, 44, 0x1d2537, 0x141a28);
+  grid.position.y = 0.01;
+  scene.add(grid);
+
+  PCS.forEach((pc, i) => buildPcGroup(pc, i === 0 ? -5.5 : 5.5));
+
+  // link between the two pads with travelling pulses
+  if (PCS.length >= 2) {
+    const curve = new THREE.QuadraticBezierCurve3(
+      new THREE.Vector3(-5.5, 0.25, 0), new THREE.Vector3(0, 2.6, 0), new THREE.Vector3(5.5, 0.25, 0));
+    const line = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints(curve.getPoints(48)),
+      new THREE.LineBasicMaterial({ color: 0x31405f, transparent: true, opacity: 0.7 }));
+    scene.add(line);
+    for (let i = 0; i < 3; i++) {
+      const p = new THREE.Mesh(new THREE.SphereGeometry(0.09, 10, 10),
+        new THREE.MeshBasicMaterial({ color: 0x6fb4ff }));
+      p.userData = { t: i / 3, curve };
+      scene.add(p); linkPulses.push(p);
+    }
+  }
+
+  clock = new THREE.Clock();
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+  animate();
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta(), t = clock.elapsedTime;
+  for (const pc of PCS) {
+    const G = pc.group; if (!G) continue;
+    G.towerH += (G.towerTargetH - G.towerH) * Math.min(1, dt * 3);
+    G.tower.scale.y = G.towerH;
+    G.tower.position.y = 0.18 + G.towerH / 2;
+    G.beacon.position.set(0, 0.5 + G.towerH + 0.4, -1.2);
+    if (G.beacon.visible) G.beacon.material.emissiveIntensity = 1 + Math.sin(t * 6) * 0.8;
+    if (G.runCube.visible) {
+      G.runCube.rotation.y += dt * 1.6; G.runCube.rotation.x += dt * 0.7;
+      G.runCube.position.y = 2.2 + Math.sin(t * 2) * 0.15;
+    }
+    G.pendCubes.forEach((cb, i) => { if (cb.visible) cb.position.y = 0.4 + Math.floor(i / 5) * 0.62 + Math.sin(t * 2 + i) * 0.05; });
+  }
+  for (const p of linkPulses) {
+    p.userData.t = (p.userData.t + dt * 0.12) % 1;
+    p.position.copy(p.userData.curve.getPoint(p.userData.t));
+  }
+  controls.update();
+  renderer.render(scene, camera);
+}
+
+// ---------- submit panel ----------
+const $ = id => document.getElementById(id);
+$('token').value = localStorage.getItem('dashToken') || '';
+$('submitBtn').onclick = () => { $('panel').style.display = 'block'; };
+$('closeBtn').onclick = () => { $('panel').style.display = 'none'; };
+$('preset').onchange = () => {
+  const p = $('preset').value;
+  if (!p) return;
+  $('project').value = p;
+  $('type').value = 'build';
+  $('command').value = "& 'D:\\ops\\scripts\\build-project.ps1' -Project " + p;
+  $('gpu').value = 0;
+  $('priority').value = 'normal';
+  $('target').value = p === 'HundredthYear' ? 'finland-pc' : 'india-pc';
+};
+function pickAuto(gpuGb) {
+  if (PCS.length < 2) return PCS[0];
+  const [a, b] = PCS;
+  if (gpuGb > 12) return PCS.find(p => p.name === 'finland-pc') || b;
+  const util = pc => (pc.status && pc.status.gpus && pc.status.gpus[0]) ? pc.status.gpus[0].utilPct : 100;
+  const alive = PCS.filter(p => !p.offline);
+  if (alive.length === 1) return alive[0];
+  return util(a) <= util(b) ? a : b;
+}
+$('sendBtn').onclick = async () => {
+  const msg = $('msg');
+  msg.className = ''; msg.textContent = 'submitting...';
+  const token = $('token').value.trim();
+  localStorage.setItem('dashToken', token);
+  const gpuGb = parseInt($('gpu').value || '0', 10);
+  const tgtName = $('target').value;
+  const pc = tgtName === 'auto' ? pickAuto(gpuGb) : PCS.find(p => p.name === tgtName);
+  if (!pc) { msg.className = 'err'; msg.textContent = 'No target PC available.'; return; }
+  try {
+    const r = await fetch(pc.base + '/api/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Dash-Token': token },
+      body: JSON.stringify({
+        project: $('project').value.trim(), type: $('type').value,
+        command: $('command').value, gpu_gb: gpuGb, priority: $('priority').value
+      })
+    });
+    const j = await r.json();
+    if (r.ok && j.ok) { msg.className = 'ok'; msg.textContent = `queued on ${pc.name}: ${j.file}`; }
+    else { msg.className = 'err'; msg.textContent = j.error || ('HTTP ' + r.status); }
+  } catch (e) { msg.className = 'err'; msg.textContent = 'failed: ' + e.message; }
+};
+
+// ---------- boot ----------
+(async () => {
+  try { await loadServers(); } catch (e) {
+    hud.innerHTML = '<span class="off">could not load servers.json</span>'; return;
+  }
+  const sel = $('target');
+  for (const pc of PCS) { const o = document.createElement('option'); o.value = o.textContent = pc.name; sel.appendChild(o); }
+  try { initScene(); } catch (e) {
+    hud.innerHTML += '<div class="off">3D unavailable: ' + e.message + ' (HUD still live)</div>';
+  }
+  await poll('status'); await poll('queue');
+  setInterval(() => poll('status'), 5000);
+  setInterval(() => poll('queue'), 8000);
+})();
+</script>
+</body>
+</html>
